@@ -1250,7 +1250,7 @@ impl WgpuRenderer {
         let mesh_pipeline = |name: &str, cull: Option<wgpu::Face>| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(&format!("{name}_layout")),
-                bind_group_layouts: &[Some(&layouts.globals), Some(&layouts.texture)],
+                bind_group_layouts: &[Some(&layouts.globals), None, Some(&layouts.texture)],
                 immediate_size: 0,
             });
             let vertex_attributes = [
@@ -2076,7 +2076,7 @@ impl WgpuRenderer {
             }
             if last_texture != Some(run.texture_id) {
                 if let Some(texture) = texture_bind_groups.get(&run.texture_id) {
-                    pass.set_bind_group(1, texture, &[]);
+                    pass.set_bind_group(2, texture, &[]);
                 }
                 last_texture = Some(run.texture_id);
             }
