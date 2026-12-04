@@ -2583,6 +2583,34 @@ impl WgpuRenderer {
             let available_texels = u64::from(*width - x);
             let remaining_bytes = data.len() - byte_offset;
             let complete_texels = remaining_bytes as u64 / INSTANCE_TEXTURE_TEXEL_SIZE;
+            if x == 0 && complete_texels >= u64::from(*width) {
+                let full_rows = (complete_texels / u64::from(*width))
+                    .min(u64::from(*height - y));
+                let row_bytes = (*width as usize) * (INSTANCE_TEXTURE_TEXEL_SIZE as usize);
+                let byte_count = (full_rows as usize) * row_bytes;
+                resources.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &data[byte_offset..byte_offset + byte_count],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_bytes as u32),
+                        rows_per_image: Some(full_rows as u32),
+                    },
+                    wgpu::Extent3d {
+                        width: *width,
+                        height: full_rows as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                byte_offset += byte_count;
+                texel_offset += full_rows * u64::from(*width);
+                continue;
+            }
             let texels = complete_texels.min(available_texels);
             if texels > 0 {
                 let byte_count = (texels * INSTANCE_TEXTURE_TEXEL_SIZE) as usize;
