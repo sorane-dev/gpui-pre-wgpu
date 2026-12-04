@@ -353,9 +353,14 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Box<dyn wgpu::wgt::WgpuHasDisplayHandle>) -> wgpu::Instance {
+        let flags = wgpu::InstanceFlags::default();
+        // SPIR-V debug information can stall pipeline creation in Android's
+        // emulator Vulkan driver. Keep the independent validation flags.
+        #[cfg(target_os = "android")]
+        let flags = flags - wgpu::InstanceFlags::DEBUG;
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            flags: wgpu::InstanceFlags::default(),
+            flags,
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display: Some(display),
