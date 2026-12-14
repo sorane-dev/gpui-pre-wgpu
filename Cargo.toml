@@ -51,6 +51,11 @@ name = "layout_line"
 path = "benches/layout_line.rs"
 harness = false
 
+# Added by ibis inc. for ibisOffice (2026-12-15): variable-font `font_variations` integration test (K0192).
+[[test]]
+name = "font_variations"
+path = "tests/font_variations.rs"
+
 [dependencies.anyhow]
 version = "1.0.86"
 

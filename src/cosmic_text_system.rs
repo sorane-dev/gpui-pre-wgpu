@@ -1,3 +1,4 @@
+// Modified by ibis inc. for ibisOffice (2026-12-15): implemented `PlatformTextSystem::font_variations` and variable-font `wght` axis handling for `CosmicTextSystem` (K0192).
 // Modified by ibis inc. for ibisOffice (2026-12-10): words already shaped are kept (cosmic-text's `shape-run-cache`, trimmed every
 // `SHAPE_RUN_TRIM_EVERY` lines), so a sheet of Japanese text no longer builds a harfrust shape plan for nearly every character (#418).
 // Modified by ibis inc. for ibisOffice (2026-11-18): a system face with no 'm' glyph is kept when it is a colour font (an emoji font such as Noto Color Emoji).
@@ -51,6 +52,9 @@ impl FontKey {
 struct LoadedFontKey {
     database_id: cosmic_text::fontdb::ID,
     font: FontKey,
+    /// Clamped OpenType `wght` coordinate for a variable-font instance; `None` for the base face
+    /// loaded by `load_family` (modified by ibis inc., K0192).
+    variable_weight: Option<u16>,
 }
 
 struct CosmicTextSystemState {
@@ -131,6 +135,12 @@ struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
     is_known_emoji_font: bool,
+    /// Effective weight of this loaded instance (`face.weight` for static faces, or clamped
+    /// `wght` coordinate for variable faces; modified by ibis inc., K0192).
+    weight: Weight,
+    /// OpenType variation axis coordinates active on this instance (e.g. `wght`); empty for
+    /// static faces (modified by ibis inc., K0192).
+    variations: SmallVec<[([u8; 4], f32); 2]>,
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
@@ -178,7 +188,7 @@ impl CosmicTextSystem {
             cosmic_text::Style::Italic => gpui::FontStyle::Italic,
             cosmic_text::Style::Oblique => gpui::FontStyle::Oblique,
         };
-        Ok((gpui::FontWeight(face.weight.0 as f32), style))
+        Ok((gpui::FontWeight(font.weight.0 as f32), style))
     }
 
     /// Whether `face` (a font ID a laid-out glyph run reports) belongs to the families `requested` asked for: its own family, or one
@@ -304,8 +314,9 @@ impl PlatformTextSystem for CosmicTextSystem {
         };
 
         let ix = find_best_match(font, candidates, &state)?;
+        let base_id = candidates[ix];
 
-        Ok(candidates[ix])
+        state.resolve_variable_weight(base_id, &key, font.weight)
     }
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
@@ -313,13 +324,11 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        let metrics = self
-            .0
-            .read()
-            .loaded_font(font_id)
-            .font
-            .as_swash()
-            .metrics(&[]);
+        let state = self.0.read();
+        let loaded = state.loaded_font(font_id);
+        let swash_font = loaded.font.as_swash();
+        let coords = swash_normalized_coords(&swash_font, &loaded.variations);
+        let metrics = swash_font.metrics(&coords);
 
         FontMetrics {
             units_per_em: metrics.units_per_em as u32,
@@ -379,9 +388,23 @@ impl PlatformTextSystem for CosmicTextSystem {
         }
     }
 
+    /// The OpenType variation axis coordinates active on this font when it is an instance of a
+    /// variable font; empty for static fonts or an invalid `font_id` (modified by ibis inc., K0192).
+    fn font_variations(&self, font_id: FontId) -> Vec<([u8; 4], f32)> {
+        self.0
+            .read()
+            .loaded_fonts
+            .get(font_id.0)
+            .map(|loaded| loaded.variations.to_vec())
+            .unwrap_or_default()
+    }
+
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
         let lock = self.0.read();
-        let glyph_metrics = lock.loaded_font(font_id).font.as_swash().glyph_metrics(&[]);
+        let loaded = lock.loaded_font(font_id);
+        let swash_font = loaded.font.as_swash();
+        let coords = swash_normalized_coords(&swash_font, &loaded.variations);
+        let glyph_metrics = swash_font.glyph_metrics(&coords);
         let glyph_id = glyph_id.0 as u16;
         Ok(Bounds {
             origin: point(0.0, 0.0),
@@ -445,7 +468,7 @@ impl CosmicTextSystemState {
             primary_family_name: first_family.0.clone().into(),
             stretch: face.stretch,
             style: face.style,
-            weight: face.weight,
+            weight: loaded_font.weight,
             features: loaded_font.features.clone(),
             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
         })
@@ -582,6 +605,7 @@ impl CosmicTextSystemState {
             let key = LoadedFontKey {
                 database_id,
                 font: loaded_font_key.clone(),
+                variable_weight: None,
             };
             if let Some(&font_id) = self.loaded_font_ids_by_key.get(&key) {
                 self.loaded_fonts[font_id.0].user_fallback_chain = Arc::clone(&user_fallback_chain);
@@ -589,7 +613,12 @@ impl CosmicTextSystemState {
                 continue;
             }
 
-            let font = self
+            let face_weight = self
+                .font_system
+                .db()
+                .face(database_id)
+                .map_or(cosmic_text::Weight::NORMAL, |face| face.weight);
+            let mut font = self
                 .font_system
                 .get_font(database_id, cosmic_text::Weight::NORMAL)
                 .context("Could not load font")?;
@@ -617,12 +646,28 @@ impl CosmicTextSystemState {
                 continue;
             };
 
+            let (weight, variations) = match wght_axis_range(&font.as_swash()) {
+                Some((min_w, default_w, max_w)) => {
+                    let (w, val) = clamp_wght_variation(default_w, min_w, default_w, max_w);
+                    if w != Weight::NORMAL {
+                        font = self
+                            .font_system
+                            .get_font(database_id, w)
+                            .context("Could not load font")?;
+                    }
+                    (w, smallvec::smallvec![(*b"wght", val)])
+                }
+                None => (face_weight, SmallVec::new()),
+            };
+
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
                 is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
+                weight,
+                variations,
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
@@ -631,8 +676,67 @@ impl CosmicTextSystemState {
         Ok(loaded_font_ids)
     }
 
+    /// Resolves a variable font's `wght` axis instance for the requested `font_weight`
+    /// (clamped to the font's `fvar` `wght` range); returns `base_id` unchanged for static fonts
+    /// or when the clamped weight matches the base instance (modified by ibis inc., K0192).
+    fn resolve_variable_weight(
+        &mut self,
+        base_id: FontId,
+        key: &FontKey,
+        font_weight: gpui::FontWeight,
+    ) -> Result<FontId> {
+        let (database_id, base_weight, range) = {
+            let base = self.loaded_font(base_id);
+            (
+                base.font.id(),
+                base.weight,
+                wght_axis_range(&base.font.as_swash()),
+            )
+        };
+        let Some((min_w, default_w, max_w)) = range else {
+            return Ok(base_id);
+        };
+        let (target_weight, varied_value) =
+            clamp_wght_variation(font_weight.0, min_w, default_w, max_w);
+        if base_weight == target_weight {
+            return Ok(base_id);
+        }
+
+        let var_key = LoadedFontKey {
+            database_id,
+            font: key.clone(),
+            variable_weight: Some(target_weight.0),
+        };
+        if let Some(&cached_id) = self.loaded_font_ids_by_key.get(&var_key) {
+            return Ok(cached_id);
+        }
+
+        let base = self.loaded_font(base_id);
+        let features = base.features.clone();
+        let is_known_emoji_font = base.is_known_emoji_font;
+        let user_fallback_chain = Arc::clone(&base.user_fallback_chain);
+        let varied_font = self
+            .font_system
+            .get_font(database_id, target_weight)
+            .context("Could not load variable font")?;
+        let font_id = FontId(self.loaded_fonts.len());
+        self.loaded_fonts.push(LoadedFont {
+            font: varied_font,
+            features,
+            is_known_emoji_font,
+            weight: target_weight,
+            variations: smallvec::smallvec![(*b"wght", varied_value)],
+            user_fallback_chain,
+        });
+        self.loaded_font_ids_by_key.insert(var_key, font_id);
+        Ok(font_id)
+    }
+
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
-        let glyph_metrics = self.loaded_font(font_id).font.as_swash().glyph_metrics(&[]);
+        let loaded = self.loaded_font(font_id);
+        let swash_font = loaded.font.as_swash();
+        let coords = swash_normalized_coords(&swash_font, &loaded.variations);
+        let glyph_metrics = swash_font.glyph_metrics(&coords);
         Ok(Size {
             width: glyph_metrics.advance_width(glyph_id.0 as u16),
             height: glyph_metrics.advance_height(glyph_id.0 as u16),
@@ -718,12 +822,15 @@ impl CosmicTextSystemState {
             params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
         );
 
-        let mut scaler = self
+        let mut scaler_builder = self
             .swash_scale_context
             .builder(font_ref)
             .size(pixel_size * params.scale_factor)
-            .hint(true)
-            .build();
+            .hint(true);
+        if !loaded_font.variations.is_empty() {
+            scaler_builder = scaler_builder.variations(loaded_font.variations.iter());
+        }
+        let mut scaler = scaler_builder.build();
 
         let sources: &[Source] = if params.is_emoji {
             &[
@@ -759,34 +866,82 @@ impl CosmicTextSystemState {
     /// `LoadedFont.features`, as it will have an arbitrarily chosen or empty value. The only
     /// current use of this field is for the *input* of `layout_line`, and so it's fine to use
     /// `font_id_for_cosmic_id` when computing the *output* of `layout_line`.
-    fn font_id_for_cosmic_id(&mut self, id: cosmic_text::fontdb::ID) -> Result<FontId> {
-        if let Some(ix) = self
+    fn font_id_for_cosmic_id(
+        &mut self,
+        id: cosmic_text::fontdb::ID,
+        requested_weight: Weight,
+    ) -> Result<FontId> {
+        if let Some(first_ix) = self
             .loaded_fonts
             .iter()
             .position(|loaded_font| loaded_font.font.id() == id)
         {
-            Ok(FontId(ix))
-        } else {
+            let range = wght_axis_range(&self.loaded_fonts[first_ix].font.as_swash());
+            let Some((min_w, default_w, max_w)) = range else {
+                return Ok(FontId(first_ix));
+            };
+            let (target_weight, varied_value) =
+                clamp_wght_variation(requested_weight.0 as f32, min_w, default_w, max_w);
+            if let Some(ix) = self.loaded_fonts.iter().position(|loaded_font| {
+                loaded_font.font.id() == id && loaded_font.weight == target_weight
+            }) {
+                return Ok(FontId(ix));
+            }
+            let is_known_emoji_font = self.loaded_fonts[first_ix].is_known_emoji_font;
             let font = self
                 .font_system
-                .get_font(id, cosmic_text::Weight::NORMAL)
-                .context("failed to get fallback font from cosmic-text font system")?;
+                .get_font(id, target_weight)
+                .context("failed to get fallback variable font from cosmic-text font system")?;
+            let font_id = FontId(self.loaded_fonts.len());
+            self.loaded_fonts.push(LoadedFont {
+                font,
+                features: CosmicFontFeatures::new(),
+                is_known_emoji_font,
+                weight: target_weight,
+                variations: smallvec::smallvec![(*b"wght", varied_value)],
+                user_fallback_chain: Arc::from(Vec::new()),
+            });
+            return Ok(font_id);
+        }
+
+        let (postscript_name, face_weight) = {
             let face = self
                 .font_system
                 .db()
                 .face(id)
                 .context("fallback font face not found in cosmic-text database")?;
+            (face.post_script_name.clone(), face.weight)
+        };
+        let mut font = self
+            .font_system
+            .get_font(id, Weight::NORMAL)
+            .context("failed to get fallback font from cosmic-text font system")?;
+        let (weight, variations) = match wght_axis_range(&font.as_swash()) {
+            Some((min_w, default_w, max_w)) => {
+                let (w, val) =
+                    clamp_wght_variation(requested_weight.0 as f32, min_w, default_w, max_w);
+                if w != Weight::NORMAL {
+                    font = self
+                        .font_system
+                        .get_font(id, w)
+                        .context("failed to get fallback variable font from cosmic-text font system")?;
+                }
+                (w, smallvec::smallvec![(*b"wght", val)])
+            }
+            None => (face_weight, SmallVec::new()),
+        };
 
-            let font_id = FontId(self.loaded_fonts.len());
-            self.loaded_fonts.push(LoadedFont {
-                font,
-                features: CosmicFontFeatures::new(),
-                is_known_emoji_font: check_is_known_emoji_font(&face.post_script_name),
-                user_fallback_chain: Arc::from(Vec::new()),
-            });
+        let font_id = FontId(self.loaded_fonts.len());
+        self.loaded_fonts.push(LoadedFont {
+            font,
+            features: CosmicFontFeatures::new(),
+            is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
+            weight,
+            variations,
+            user_fallback_chain: Arc::from(Vec::new()),
+        });
 
-            Ok(font_id)
-        }
+        Ok(font_id)
     }
 
     #[profiling::function]
@@ -995,7 +1150,7 @@ impl CosmicTextSystemState {
             let mut font_id = FontId(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
             if loaded_font.font.id() != glyph.font_id {
-                match self.font_id_for_cosmic_id(glyph.font_id) {
+                match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
                     std::result::Result::Ok(resolved_id) => {
                         font_id = resolved_id;
                         loaded_font = self.loaded_font(font_id);
@@ -1434,6 +1589,48 @@ fn coretext_emoji_image(postscript_name: &str, glyph_id: u16, pixel_size: f32) -
 
 fn is_colour_font(font: &swash::FontRef<'_>) -> bool {
     [b"CBDT", b"COLR", b"sbix", b"SVG "].iter().any(|tag| font.table(swash::tag_from_bytes(tag)).is_some())
+}
+
+/// The `(min, default, max)` range of an OpenType `wght` variation axis (standard 1..=1000 scale),
+/// or `None` for static fonts or non-OpenType scales (such as AAT's 0.5..3.2 range)
+/// (modified by ibis inc., K0192).
+fn wght_axis_range(font: &swash::FontRef<'_>) -> Option<(f32, f32, f32)> {
+    let axis = font
+        .variations()
+        .find_by_tag(swash::tag_from_bytes(b"wght"))?;
+    let (min, default, max) = (axis.min_value(), axis.default_value(), axis.max_value());
+    if !min.is_finite() || !default.is_finite() || !max.is_finite() || min > max || max < 100.0 {
+        return None;
+    }
+    Some((min, default.clamp(min, max), max))
+}
+
+/// Clamps a requested weight to an OpenType `wght` axis range and returns the aligned
+/// `(cosmic_text::Weight, f32)` pair shared by shaping, swash rasterization, and `font_variations`
+/// (modified by ibis inc., K0192).
+fn clamp_wght_variation(requested: f32, min_w: f32, default_w: f32, max_w: f32) -> (Weight, f32) {
+    let raw = if requested.is_finite() {
+        requested
+    } else {
+        default_w
+    };
+    let clamped = raw.clamp(min_w, max_w);
+    let weight_u16 = clamped.round().clamp(1.0, 1000.0) as u16;
+    (Weight(weight_u16), (weight_u16 as f32).clamp(min_w, max_w))
+}
+
+/// Normalized variation coordinates for swash metrics queries; empty for static fonts
+/// (modified by ibis inc., K0192).
+fn swash_normalized_coords(
+    font: &swash::FontRef<'_>,
+    variations: &[([u8; 4], f32)],
+) -> SmallVec<[swash::NormalizedCoord; 4]> {
+    if variations.is_empty() {
+        return SmallVec::new();
+    }
+    font.variations()
+        .normalized_coords(variations.iter())
+        .collect()
 }
 
 fn check_is_known_emoji_font(postscript_name: &str) -> bool {
