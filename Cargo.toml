@@ -56,6 +56,11 @@ harness = false
 name = "font_variations"
 path = "tests/font_variations.rs"
 
+# Added by ibis inc. for ibisOffice (2026-12-16): RTL glyph order and LTR paragraph base tests (K0129).
+[[test]]
+name = "k0129_rtl"
+path = "tests/k0129_rtl.rs"
+
 [dependencies.anyhow]
 version = "1.0.86"
 

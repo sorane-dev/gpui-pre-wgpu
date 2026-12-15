@@ -1,3 +1,4 @@
+// Modified by ibis inc. for ibisOffice (2026-12-16): force LTR paragraph base direction in `layout_line_no_separators` via leading U+200E (LRM) when the text would otherwise infer an RTL paragraph base, stripping the LRM glyph and rebasing glyph indices/positions back to `text` (K0129).
 // Modified by ibis inc. for ibisOffice (2026-12-15): implemented `PlatformTextSystem::font_variations` and variable-font `wght` axis handling for `CosmicTextSystem` (K0192).
 // Modified by ibis inc. for ibisOffice (2026-12-10): words already shaped are kept (cosmic-text's `shape-run-cache`, trimmed every
 // `SHAPE_RUN_TRIM_EVERY` lines), so a sheet of Japanese text no longer builds a harfrust shape plan for nearly every character (#418).
@@ -1052,8 +1053,23 @@ impl CosmicTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> LineLayout {
+        // K0129: `cosmic_text::ShapeLine::new` infers the paragraph base direction from the first strong
+        // character (`BidiInfo::new(line, None)`), reversing the run order of LTR-base lines that begin
+        // with an RTL word (e.g. `"שלום def"` → `"def םולש"`). Prepending a single U+200E (LRM) forces
+        // UBA P2/P3 to LTR base direction while keeping every RTL run shaped right-to-left inside itself,
+        // matching DirectWrite and CoreText. Purely LTR-base text skips the prefix with zero allocation.
+        let (shaped_text, prefix_len): (Cow<'_, str>, usize) = if needs_ltr_base_mark(text) {
+            let mut prefixed = String::with_capacity('\u{200E}'.len_utf8() + text.len());
+            prefixed.push('\u{200E}');
+            prefixed.push_str(text);
+            (Cow::Owned(prefixed), '\u{200E}'.len_utf8())
+        } else {
+            (Cow::Borrowed(text), 0)
+        };
+
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
+        let mut prefix_attributed = prefix_len == 0;
         for run in font_runs {
             let run_end = offs + run.len;
 
@@ -1063,6 +1079,10 @@ impl CosmicTextSystemState {
             };
 
             let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
+            if !prefix_attributed {
+                attrs_list.add_span(0..prefix_len, &primary_attrs);
+                prefix_attributed = true;
+            }
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
@@ -1096,14 +1116,14 @@ impl CosmicTextSystemState {
                     None => &primary_attrs,
                     Some(ix) => &fallback_attrs[ix],
                 };
-                attrs_list.add_span(span.start..span.end, attrs);
+                attrs_list.add_span((span.start + prefix_len)..(span.end + prefix_len), attrs);
             }
             offs = run_end;
         }
 
         let line = ShapeLine::new(
             &mut self.font_system,
-            text,
+            &shaped_text,
             &attrs_list,
             cosmic_text::Shaping::Advanced,
             4,
@@ -1133,6 +1153,19 @@ impl CosmicTextSystemState {
             };
         };
 
+        // If the synthetic leading U+200E produced any glyph (normally 0-width or omitted),
+        // exclude it and subtract any advance it contributed so positions and width match `text`.
+        let prefix_width: f32 = if prefix_len > 0 {
+            layout
+                .glyphs
+                .iter()
+                .filter(|glyph| glyph.start < prefix_len)
+                .map(|glyph| glyph.w)
+                .sum()
+        } else {
+            0.0
+        };
+
         let missing_glyphs = self.missing_glyph_sink.as_ref().map(|_| {
             self.missing_glyphs(
                 text,
@@ -1140,13 +1173,16 @@ impl CosmicTextSystemState {
                 layout
                     .glyphs
                     .iter()
-                    .filter(|glyph| glyph.glyph_id == 0)
-                    .map(|glyph| glyph.start),
+                    .filter(|glyph| glyph.start >= prefix_len && glyph.glyph_id == 0)
+                    .map(|glyph| glyph.start - prefix_len),
             )
         });
 
         let mut runs: Vec<ShapedRun> = Vec::new();
         for glyph in &layout.glyphs {
+            if glyph.start < prefix_len {
+                continue;
+            }
             let mut font_id = FontId(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
             if loaded_font.font.id() != glyph.font_id {
@@ -1176,10 +1212,10 @@ impl CosmicTextSystemState {
                 // GPOS placement (`palt`, kerning, mark positioning) is in `x_offset`/`y_offset`, in em; cosmic-text's own
                 // `LayoutGlyph::physical` adds it, so a position taken from `x`/`y` alone left it out (modified by ibis inc., #230).
                 position: point(
-                    (glyph.x + glyph.font_size * glyph.x_offset).into(),
+                    (glyph.x - prefix_width + glyph.font_size * glyph.x_offset).into(),
                     (glyph.y - glyph.font_size * glyph.y_offset).into(),
                 ),
-                index: glyph.start,
+                index: glyph.start - prefix_len,
                 is_emoji,
             };
 
@@ -1202,7 +1238,7 @@ impl CosmicTextSystemState {
 
         LineLayout {
             font_size,
-            width: layout.w.into(),
+            width: (layout.w - prefix_width).max(0.0).into(),
             ascent: layout.max_ascent.into(),
             descent: layout.max_descent.into(),
             runs,
@@ -1284,6 +1320,29 @@ impl CosmicTextSystemState {
             FallbackFontClass::Proportional
         }
     }
+}
+
+/// Whether `unicode_bidi::BidiInfo::new(text, None)` (which `cosmic_text::ShapeLine::new` uses)
+/// would infer an RTL paragraph base direction (modified by ibis inc., K0129).
+///
+/// Fast-paths on the first strong directional character (`L` -> false, `R`/`AL` -> true) without
+/// allocating; falls back to `BidiInfo::new` only if an explicit isolate/override appears first.
+fn needs_ltr_base_mark(text: &str) -> bool {
+    use unicode_bidi::BidiClass;
+    for ch in text.chars() {
+        match unicode_bidi::bidi_class(ch) {
+            BidiClass::L => return false,
+            BidiClass::R | BidiClass::AL => return true,
+            BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => {
+                return unicode_bidi::BidiInfo::new(text, None)
+                    .paragraphs
+                    .first()
+                    .is_some_and(|p| p.level.is_rtl());
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[inline(always)]
