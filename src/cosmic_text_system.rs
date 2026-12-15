@@ -969,6 +969,7 @@ impl CosmicTextSystemState {
             font_size,
             len: text.len(),
             ligatures: Vec::new(),
+            bidi: Vec::new(),
             ..Default::default()
         };
         let mut paragraph_start = 0;
@@ -1150,6 +1151,7 @@ impl CosmicTextSystemState {
                 runs: Vec::new(),
                 len: text.len(),
                 ligatures: Vec::new(),
+                bidi: Vec::new(),
             };
         };
 
@@ -1244,6 +1246,7 @@ impl CosmicTextSystemState {
             runs,
             len: text.len(),
             ligatures: Vec::new(),
+            bidi: Vec::new(),
         }
     }
 
