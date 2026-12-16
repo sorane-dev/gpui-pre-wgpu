@@ -1583,10 +1583,12 @@ fn transformed_bilinear(sprite: PolychromeSprite, uv: vec2<f32>, atlas_size: vec
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let sprite = load_poly_sprite(input.sprite_id);
-    // Not outside the tile's own texels (half a texel in): a picture enlarged, or a turned one's edge, does not take the neighbouring tile's colors (ibis K0119).
+    // Not outside the tile's own texels (half a texel in): a picture enlarged, or a turned one's edge, does not take the neighbouring tile's colors (ibis K0119); nor outside the part of a cropped picture that shows (uv_*): what was cut away gives no color to its edge (ibis K0192).
     let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
-    let tile_min = (vec2<f32>(sprite.tile.bounds.origin) + vec2<f32>(0.5)) / atlas_size;
-    let tile_max = (vec2<f32>(sprite.tile.bounds.origin) + vec2<f32>(sprite.tile.bounds.size) - vec2<f32>(0.5)) / atlas_size;
+    let shown_min = vec2<f32>(sprite.tile.bounds.origin) + vec2<f32>(sprite.uv_left, sprite.uv_top) * vec2<f32>(sprite.tile.bounds.size);
+    let shown_max = shown_min + vec2<f32>(sprite.uv_width, sprite.uv_height) * vec2<f32>(sprite.tile.bounds.size);
+    let tile_min = (shown_min + vec2<f32>(0.5)) / atlas_size;
+    let tile_max = (shown_max - vec2<f32>(0.5)) / atlas_size;
     let sample = textureSample(t_sprite, s_sprite, clamp(input.tile_position, tile_min, max(tile_min, tile_max)));
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
