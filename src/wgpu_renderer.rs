@@ -1,3 +1,4 @@
+// Modified by ibis inc. for ibisOffice (2026-12-24, ibisOffice 0.8.13 ended while zooming a presentation of pictures): a texture the scene names and the atlas has not is left out of the frame (`gpui::gpu_memory::note_missing_texture`), not a panic.
 // Modified by ibis inc. for ibisOffice (2026-12-07, GitHub issue #401): the GPU buffers and textures made are counted by label (`gpui::gpu_memory::made`), and those a frame stops using (replaced, or made for the frame only) are destroyed when it is submitted (`destroy_retired`): the browser's WebGPU frees nothing when one is dropped.
 // Modified by ibis inc. for ibisOffice (2026-12-08, GitHub issue #401): `frames_in_flight`, the frames submitted the GPU has not finished (the web window waits while it is high).
 // Modified by ibis inc. for ibisOffice (2026-12-08, GitHub issue #401): the instance data is bound whole by one bind group kept until the buffer or the outlines' table changes, and a texture's bind group is kept for its view (`kept_texture_bind_group`): they were made for every draw of every frame.
@@ -2498,7 +2499,7 @@ impl WgpuRenderer {
         if range.is_empty() {
             return;
         }
-        let texture_info = self.atlas.get_texture_info(texture_id);
+        let Some(texture_info) = self.atlas.get_texture_info(texture_id) else { return };
         let texture = self.kept_texture_bind_group(&texture_info.view);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);

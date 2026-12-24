@@ -1,3 +1,4 @@
+// Modified by ibis inc. for ibisOffice (2026-12-24, ibisOffice 0.8.13 ended while zooming a presentation of pictures): a texture the scene names and the atlas has not is left out of the frame (`gpui::gpu_memory::note_missing_texture`), not a panic.
 // Modified by ibis inc. for ibisOffice (2026-12-07, GitHub issue #401): an atlas texture no tile uses is destroyed (`destroy()`) when it is let go, not left to the browser's garbage collection; the textures made and destroyed are counted.
 // Modified by ibis inc. (ibisOffice K0120): a picture wider or taller than 128 px has a texture of its own, of its own size, freed when the picture goes;
 // the graphics memory of the atlas is recorded by the region each tile takes, not by the whole texture.
@@ -95,12 +96,13 @@ impl WgpuAtlas {
         lock.backend.flush_uploads();
     }
 
-    pub fn get_texture_info(&self, id: AtlasTextureId) -> WgpuTextureInfo {
+    pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
         let lock = self.0.lock();
-        let texture = &lock.backend.storage[id];
-        WgpuTextureInfo {
-            view: texture.view.clone(),
+        let found = lock.backend.storage.get(id).map(|texture| WgpuTextureInfo { view: texture.view.clone() });
+        if found.is_none() {
+            gpui::gpu_memory::note_missing_texture();
         }
+        found
     }
 
     /// Clears all cached textures and tiles, forcing them to be recreated.
