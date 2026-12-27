@@ -677,56 +677,113 @@ impl CosmicTextSystemState {
         Ok(loaded_font_ids)
     }
 
+    /// Resolves variable `wght` axis instances for each entry in `user_fallback_chain` so
+    /// variable companion faces (e.g. Bunsen OTC GJ/EX faces) match the primary face's weight.
+    fn resolve_fallback_chain_weight(
+        &mut self,
+        chain: &Arc<[(FontId, SharedString)]>,
+        features: &FontFeatures,
+        font_weight: gpui::FontWeight,
+    ) -> Result<Arc<[(FontId, SharedString)]>> {
+        if chain.is_empty() {
+            return Ok(Arc::clone(chain));
+        }
+        let mut resolved: Vec<(FontId, SharedString)> = Vec::with_capacity(chain.len());
+        let mut changed = false;
+        for (fb_id, fb_family) in chain.iter() {
+            let fb_key = FontKey::new(fb_family.clone(), features.clone(), None);
+            let next_id = self.resolve_variable_weight(*fb_id, &fb_key, font_weight)?;
+            if next_id != *fb_id {
+                changed = true;
+            }
+            resolved.push((next_id, fb_family.clone()));
+        }
+        if !changed {
+            return Ok(Arc::clone(chain));
+        }
+        Ok(Arc::from(resolved))
+    }
+
     /// Resolves a variable font's `wght` axis instance for the requested `font_weight`
-    /// (clamped to the font's `fvar` `wght` range); returns `base_id` unchanged for static fonts
-    /// or when the clamped weight matches the base instance (modified by ibis inc., K0192).
+    /// (clamped to the font's `fvar` `wght` range), propagating `font_weight` to any variable
+    /// faces in `user_fallback_chain`; returns `base_id` unchanged when neither the primary face
+    /// nor any fallback face needs a different variable weight (modified by ibis inc., K0192;
+    /// extended for composite OTC fallback weight sync).
     fn resolve_variable_weight(
         &mut self,
         base_id: FontId,
         key: &FontKey,
         font_weight: gpui::FontWeight,
     ) -> Result<FontId> {
-        let (database_id, base_weight, range) = {
+        let (database_id, base_weight, range, base_chain) = {
             let base = self.loaded_font(base_id);
             (
                 base.font.id(),
                 base.weight,
                 wght_axis_range(&base.font.as_swash()),
+                Arc::clone(&base.user_fallback_chain),
             )
         };
-        let Some((min_w, default_w, max_w)) = range else {
-            return Ok(base_id);
+        let user_fallback_chain =
+            self.resolve_fallback_chain_weight(&base_chain, &key.features, font_weight)?;
+        let chain_changed = user_fallback_chain.len() != base_chain.len()
+            || user_fallback_chain
+                .iter()
+                .zip(base_chain.iter())
+                .any(|(a, b)| a.0 != b.0);
+
+        let (cache_weight, target_weight, varied_value) = match range {
+            Some((min_w, default_w, max_w)) => {
+                let (tw, val) = clamp_wght_variation(font_weight.0, min_w, default_w, max_w);
+                if base_weight == tw && !chain_changed {
+                    return Ok(base_id);
+                }
+                (tw.0, tw, Some(val))
+            }
+            None => {
+                if !chain_changed {
+                    return Ok(base_id);
+                }
+                let requested = font_weight.0.round().clamp(1.0, 1000.0) as u16;
+                (requested, base_weight, None)
+            }
         };
-        let (target_weight, varied_value) =
-            clamp_wght_variation(font_weight.0, min_w, default_w, max_w);
-        if base_weight == target_weight {
-            return Ok(base_id);
-        }
 
         let var_key = LoadedFontKey {
             database_id,
             font: key.clone(),
-            variable_weight: Some(target_weight.0),
+            variable_weight: Some(cache_weight),
         };
         if let Some(&cached_id) = self.loaded_font_ids_by_key.get(&var_key) {
             return Ok(cached_id);
         }
 
-        let base = self.loaded_font(base_id);
-        let features = base.features.clone();
-        let is_known_emoji_font = base.is_known_emoji_font;
-        let user_fallback_chain = Arc::clone(&base.user_fallback_chain);
-        let varied_font = self
-            .font_system
-            .get_font(database_id, target_weight)
-            .context("Could not load variable font")?;
+        let (features, is_known_emoji_font, base_font, base_variations) = {
+            let base = self.loaded_font(base_id);
+            (
+                base.features.clone(),
+                base.is_known_emoji_font,
+                Arc::clone(&base.font),
+                base.variations.clone(),
+            )
+        };
+        let (varied_font, variations) = match varied_value {
+            Some(val) => {
+                let font = self
+                    .font_system
+                    .get_font(database_id, target_weight)
+                    .context("Could not load variable font")?;
+                (font, smallvec::smallvec![(*b"wght", val)])
+            }
+            None => (base_font, base_variations),
+        };
         let font_id = FontId(self.loaded_fonts.len());
         self.loaded_fonts.push(LoadedFont {
             font: varied_font,
             features,
             is_known_emoji_font,
             weight: target_weight,
-            variations: smallvec::smallvec![(*b"wght", varied_value)],
+            variations,
             user_fallback_chain,
         });
         self.loaded_font_ids_by_key.insert(var_key, font_id);
@@ -1087,7 +1144,11 @@ impl CosmicTextSystemState {
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = properties
                 .fallback_chain
                 .iter()
-                .map(|(font_id, family_name)| properties.attributes(*font_id, family_name))
+                .map(|(font_id, family_name)| {
+                    properties
+                        .attributes(*font_id, family_name)
+                        .weight(self.loaded_font(*font_id).weight)
+                })
                 .collect();
 
             let spans = if properties.fallback_chain.is_empty() {
@@ -1187,7 +1248,9 @@ impl CosmicTextSystemState {
             }
             let mut font_id = FontId(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
-            if loaded_font.font.id() != glyph.font_id {
+            if loaded_font.font.id() != glyph.font_id
+                || (loaded_font.weight != glyph.font_weight && !loaded_font.variations.is_empty())
+            {
                 match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
                     std::result::Result::Ok(resolved_id) => {
                         font_id = resolved_id;

@@ -66,6 +66,10 @@ path = "tests/k0414_missing_texture.rs"
 name = "k0129_rtl"
 path = "tests/k0129_rtl.rs"
 
+[[test]]
+name = "variable_otc_fallback"
+path = "tests/variable_otc_fallback.rs"
+
 [dependencies.anyhow]
 version = "1.0.86"
 
