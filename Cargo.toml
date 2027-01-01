@@ -32,12 +32,19 @@ zed-version = "0.1.0"
 zed-rev = "bcf6582ce3500df93a8a39366640173e6786cea6"
 
 [features]
-default = []
+default = ["renderer"]
+renderer = [
+    "dep:bytemuck",
+    "dep:etagere",
+    "dep:raw-window-handle",
+    "dep:wgpu",
+]
 # Retained as a no-op feature for compatibility with gpui-pre-linux / gpui-pre-platform.
 font-kit = []
 # WgpuHeadlessRenderer (added by ibis inc. for ibisOffice): GPUI's headless
 # renderer trait is part of its test support.
 test-support = [
+    "renderer",
     "gpui/test-support",
     "dep:image",
 ]
@@ -61,6 +68,7 @@ path = "tests/font_variations.rs"
 [[test]]
 name = "k0414_missing_texture"
 path = "tests/k0414_missing_texture.rs"
+required-features = ["renderer"]
 
 # Added by ibis inc. for ibisOffice (2026-12-16): RTL glyph order and LTR paragraph base tests (K0129).
 [[test]]
@@ -80,6 +88,7 @@ version = "1.0.86"
 
 [dependencies.bytemuck]
 version = "1"
+optional = true
 
 [dependencies.collections]
 version = "=0.3.6"
@@ -87,6 +96,7 @@ package = "gpui-pre-collections"
 
 [dependencies.etagere]
 version = "0.2"
+optional = true
 
 [dependencies.gpui]
 version = "=0.3.6"
@@ -118,6 +128,7 @@ version = "1"
 
 [dependencies.raw-window-handle]
 version = "0.6"
+optional = true
 
 [dependencies.skrifa]
 version = "0.50"
@@ -147,6 +158,7 @@ version = "1.10"
 
 [dependencies.wgpu]
 version = "29.0.4"
+optional = true
 
 [dependencies.zeno]
 version = "0.3"
@@ -169,6 +181,7 @@ features = ["HtmlCanvasElement"]
 [target.'cfg(target_family = "wasm")'.dependencies.wgpu]
 version = "29.0.4"
 features = ["webgl"]
+optional = true
 
 [dev-dependencies.write-fonts]
 version = "0.56"

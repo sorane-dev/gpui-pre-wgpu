@@ -112,6 +112,12 @@ pub(crate) struct FontRegistry {
     faces: Vec<FaceEntry>,
     /// Lowercased family name -> list of `FaceId`s (preserves registration order).
     by_family_lower: HashMap<String, SmallVec<[FaceId; 4]>>,
+    /// Lowercased alias family name -> target family name (e.g. `.SystemUIFont` -> `SF Pro`).
+    family_aliases: HashMap<String, String>,
+    /// Canonicalized file paths already registered via `add_font_file` (prevents duplicates when
+    /// OS font APIs like CTFontCollection or IDWriteFontSet report files already scanned).
+    #[cfg(not(target_family = "wasm"))]
+    seen_paths: HashSet<PathBuf>,
     /// Normalized system Han locale (`ja`, `ko`, `zh-TW`, `zh-HK`, `zh-CN`, or empty).
     pub(crate) han_locale: String,
     /// Cached deduplicated font copies for `PlatformTextSystem::font_data`.
@@ -124,6 +130,9 @@ impl FontRegistry {
         let mut reg = Self {
             faces: Vec::new(),
             by_family_lower: HashMap::new(),
+            family_aliases: HashMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            seen_paths: HashSet::new(),
             han_locale: locale,
             font_files: HashMap::new(),
         };
@@ -131,6 +140,13 @@ impl FontRegistry {
             reg.load_system_fonts();
         }
         reg
+    }
+
+    pub(crate) fn register_family_alias(&mut self, alias: &str, target: &str) {
+        if !alias.is_empty() && !target.is_empty() {
+            self.family_aliases
+                .insert(alias.to_ascii_lowercase(), target.to_string());
+        }
     }
 
     pub(crate) fn face(&self, id: FaceId) -> Option<&FaceEntry> {
@@ -178,11 +194,17 @@ impl FontRegistry {
         out
     }
 
-    /// Resolve generic CSS/GPUI family aliases (`sans-serif`, `serif`, `monospace`, etc.)
-    /// to an installed family name matching the system locale.
+    /// Resolve explicit platform aliases (e.g. `.SystemUIFont`) and generic CSS/GPUI family names
+    /// (`sans-serif`, `serif`, `monospace`, etc.) to an installed family name.
     pub(crate) fn resolve_family_name<'a>(&self, name: &'a str) -> Cow<'a, str> {
         if !self.face_ids_for_family(name).is_empty() {
             return Cow::Borrowed(name);
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(target) = self.family_aliases.get(&lower)
+            && !self.face_ids_for_family(target).is_empty()
+        {
+            return Cow::Owned(target.clone());
         }
         let candidates: &[&str] = match name.to_ascii_lowercase().as_str() {
             "sans-serif" | "system-ui" | ".systemuifont" => &[
@@ -259,6 +281,10 @@ impl FontRegistry {
         path: &std::path::Path,
         added_by_app: bool,
     ) -> Result<SmallVec<[FaceId; 4]>> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !added_by_app && self.seen_paths.contains(&canonical) {
+            return Ok(SmallVec::new());
+        }
         let file = std::fs::File::open(path)?;
         // SAFETY: Read-only memory mapping of a font file; standard practice matching fontdb/mmap.
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
@@ -267,7 +293,9 @@ impl FontRegistry {
             path: path.to_path_buf(),
             blob,
         };
-        Ok(self.register_backing(backing, added_by_app))
+        let added = self.register_backing(backing, added_by_app);
+        self.seen_paths.insert(canonical);
+        Ok(added)
     }
 
     #[cfg(target_family = "wasm")]

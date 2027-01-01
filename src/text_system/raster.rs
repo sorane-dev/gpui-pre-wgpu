@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use gpui::{FontId, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y};
@@ -14,7 +15,17 @@ use skrifa::raw::model::glyph::color::{
 };
 use skrifa::raw::types::{BoundingBox, Matrix};
 use skrifa::{DrawMemory, Font, GlyphId, HintOptions, PathSink, RasterTarget, ScalerFont};
-use zeno::{Command, Format, Mask, Origin, Placement, Scratch, Vector};
+use zeno::{Command, Format, Mask, Origin, Placement, Scratch, Stroke, Style, Transform, Vector};
+
+/// Optional platform callback for private color-emoji bitmap formats (e.g. Apple `emjc` inside `sbix` on macOS).
+/// Signature: `(postscript_name, glyph_id, ppem) -> Option<(left, top, width, height, rgba_bytes)>`.
+pub type EmojiRasterizer =
+    Arc<dyn Fn(&str, u32, f32) -> Option<(i32, i32, u32, u32, Vec<u8>)> + Send + Sync>;
+
+/// Horizontal shear factor for synthetic italic (~11.3°, matching Word/CoreText oblique).
+const SYNTHETIC_SLANT: f32 = 0.2;
+/// Stroke width in ems for synthetic bold (matching macOS fork's `SYNTHETIC_BOLD_STROKE`).
+const SYNTHETIC_BOLD_STROKE: f32 = 0.035;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageContent {
@@ -50,6 +61,7 @@ pub(crate) struct RasterCache {
     zeno_scratch: Scratch,
     cmd_buf: Vec<Command>,
     draw_buf: Vec<u8>,
+    emoji_rasterizer: Option<EmojiRasterizer>,
 }
 
 impl Default for RasterCache {
@@ -59,32 +71,56 @@ impl Default for RasterCache {
             zeno_scratch: Scratch::new(),
             cmd_buf: Vec::with_capacity(128),
             draw_buf: Vec::new(),
+            emoji_rasterizer: None,
         }
     }
 }
 
 impl RasterCache {
+    pub(crate) fn set_emoji_rasterizer(&mut self, hook: EmojiRasterizer) {
+        self.emoji_rasterizer = Some(hook);
+    }
+
     pub(crate) fn render_glyph(
         &mut self,
         font: &Font,
         postscript_name: &str,
         params: &RenderGlyphParams,
+        synthetic_bold: bool,
+        synthetic_italic: bool,
     ) -> Result<GlyphImage> {
         let ppem = f32::from(params.font_size) * params.scale_factor;
         let gid = GlyphId::new(params.glyph_id.0);
 
-        // On iOS, Apple Color Emoji stores bitmaps in Apple's private `emjc` format inside `sbix`.
-        #[cfg(target_os = "ios")]
         if params.is_emoji {
+            // Optional platform hook (e.g. macOS CoreText for Apple Color Emoji `emjc` inside `sbix`).
+            if let Some(ref hook) = self.emoji_rasterizer {
+                if let Some((left, top, width, height, data)) =
+                    hook(postscript_name, params.glyph_id.0, ppem)
+                {
+                    if width > 0 && height > 0 {
+                        return Ok(GlyphImage {
+                            content: ImageContent::Color,
+                            placement: Placement {
+                                left,
+                                top,
+                                width,
+                                height,
+                            },
+                            data,
+                        });
+                    }
+                }
+            }
+
+            // On iOS, Apple Color Emoji stores bitmaps in Apple's private `emjc` format inside `sbix`.
+            #[cfg(target_os = "ios")]
             if let Ok(gid16) = u16::try_from(params.glyph_id.0) {
                 if let Some(image) = coretext_emoji_image(postscript_name, gid16, ppem) {
                     return Ok(image);
                 }
             }
-        }
-        let _ = postscript_name;
 
-        if params.is_emoji {
             // 1. COLR v0 / v1 (supports PaintGlyph2 24-bit GIDs & variable color fonts).
             if let Some(img) = render_colr_glyph(font, gid, ppem) {
                 return Ok(img);
@@ -94,10 +130,11 @@ impl RasterCache {
                 return Ok(img);
             }
         }
+        let _ = postscript_name;
 
         // 3. Vector outline (VARC / GLYF 2次・3次 / glyf / GVAR / CFF2 / CFF) via skrifa 0.50 + zeno,
         //    with exact-size EBDT bitmap check only when the font actually has bitmap strikes.
-        self.render_outline_glyph(font, gid, ppem, params)
+        self.render_outline_glyph(font, gid, ppem, params, synthetic_bold, synthetic_italic)
     }
 
     fn render_outline_glyph(
@@ -106,6 +143,8 @@ impl RasterCache {
         gid: GlyphId,
         ppem: f32,
         params: &RenderGlyphParams,
+        synthetic_bold: bool,
+        synthetic_italic: bool,
     ) -> Result<GlyphImage> {
         let key = ScalerKey {
             font_id: params.font_id,
@@ -134,7 +173,7 @@ impl RasterCache {
             }
         });
 
-        if !params.is_emoji && entry.has_bitmaps {
+        if !params.is_emoji && !synthetic_bold && !synthetic_italic && entry.has_bitmaps {
             if let Some(img) = render_bitmap_glyph(font, gid, ppem, false) {
                 return Ok(img);
             }
@@ -183,11 +222,42 @@ impl RasterCache {
         } else {
             Format::Alpha
         };
-        let (data, placement) = Mask::with_scratch(&self.cmd_buf, &mut self.zeno_scratch)
+        let transform = synthetic_italic.then_some(Transform::new(
+            1.0,
+            0.0,
+            SYNTHETIC_SLANT,
+            1.0,
+            0.0,
+            0.0,
+        ));
+        let (fill_data, fill_place) = Mask::with_scratch(&self.cmd_buf, &mut self.zeno_scratch)
             .origin(Origin::BottomLeft)
             .format(format)
             .offset(subpixel_offset)
+            .transform(transform)
             .render();
+
+        let (data, placement) = if synthetic_bold && ppem > 0.0 {
+            let stroke_w = (ppem * SYNTHETIC_BOLD_STROKE).max(0.5);
+            let (stroke_data, stroke_place) =
+                Mask::with_scratch(&self.cmd_buf, &mut self.zeno_scratch)
+                    .origin(Origin::BottomLeft)
+                    .format(format)
+                    .offset(subpixel_offset)
+                    .transform(transform)
+                    .style(Style::Stroke(Stroke::new(stroke_w)))
+                    .render();
+            let bpp = if params.subpixel_rendering { 4 } else { 1 };
+            merge_masks_max(
+                &fill_data,
+                fill_place,
+                &stroke_data,
+                stroke_place,
+                bpp,
+            )
+        } else {
+            (fill_data, fill_place)
+        };
 
         Ok(GlyphImage {
             content: if params.subpixel_rendering {
@@ -199,6 +269,56 @@ impl RasterCache {
             data,
         })
     }
+}
+
+/// Composites two `Origin::BottomLeft` masks using per-channel maximum (used for synthetic bold fill+stroke).
+fn merge_masks_max(
+    a: &[u8],
+    pa: Placement,
+    b: &[u8],
+    pb: Placement,
+    bpp: usize,
+) -> (Vec<u8>, Placement) {
+    if pa.width == 0 || pa.height == 0 {
+        return (b.to_vec(), pb);
+    }
+    if pb.width == 0 || pb.height == 0 {
+        return (a.to_vec(), pa);
+    }
+    let left = pa.left.min(pb.left);
+    let top = pa.top.max(pb.top);
+    let right = (pa.left + pa.width as i32).max(pb.left + pb.width as i32);
+    let bottom = (pa.top - pa.height as i32).min(pb.top - pb.height as i32);
+    let width = (right - left).max(0) as u32;
+    let height = (top - bottom).max(0) as u32;
+    let mut out = vec![0u8; width as usize * height as usize * bpp];
+
+    let blit_max = |dst: &mut [u8], src: &[u8], p: Placement| {
+        let x_off = (p.left - left) as usize;
+        let y_off = (top - p.top) as usize;
+        for row in 0..p.height as usize {
+            let dst_row = ((y_off + row) * width as usize + x_off) * bpp;
+            let src_row = row * p.width as usize * bpp;
+            let row_bytes = p.width as usize * bpp;
+            for i in 0..row_bytes {
+                let v = src[src_row + i];
+                if v > dst[dst_row + i] {
+                    dst[dst_row + i] = v;
+                }
+            }
+        }
+    };
+    blit_max(&mut out, a, pa);
+    blit_max(&mut out, b, pb);
+    (
+        out,
+        Placement {
+            left,
+            top,
+            width,
+            height,
+        },
+    )
 }
 
 struct ZenoPathSink<'a>(&'a mut Vec<Command>);

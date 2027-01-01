@@ -1144,3 +1144,63 @@ fn cjk_contiguous_run_no_single_char_splitting_and_gate2_timing() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn platform_extension_hooks_synthetic_styles_alias_and_emoji_callback() -> Result<()> {
+    let ts = UnifiedTextSystem::new_without_system_fonts("OFF2026 Bench");
+    ts.add_fonts(vec![Cow::Owned(build_ascii_cjk_bench_font())])?;
+    ts.set_synthetic_styles_enabled(true);
+    ts.register_family_alias(".SystemUIFont", "OFF2026 Bench");
+    ts.set_rendering_mode(gpui::TextRenderingMode::Grayscale);
+
+    // Family alias resolves to the target font
+    let alias_id = ts.font_id(&gpui::font(".SystemUIFont"))?;
+    let reg_id = ts.font_id(&gpui::font("OFF2026 Bench"))?;
+    assert_eq!(ts.recommended_rendering_mode(reg_id, px(16.0)), gpui::TextRenderingMode::Grayscale);
+    assert_eq!(ts.synthetic_style(alias_id), (false, false));
+
+    // Synthetic bold & italic on a static Regular-only font
+    let synth_bold = ts.font_id(&Font {
+        weight: FontWeight::BOLD,
+        ..gpui::font("OFF2026 Bench")
+    })?;
+    let synth_italic = ts.font_id(&Font {
+        style: gpui::FontStyle::Italic,
+        ..gpui::font("OFF2026 Bench")
+    })?;
+    assert_ne!(reg_id, synth_bold);
+    assert_ne!(reg_id, synth_italic);
+    assert_eq!(ts.synthetic_style(synth_bold), (true, false));
+    assert_eq!(ts.synthetic_style(synth_italic), (false, true));
+
+    let gid = ts.glyph_for_char(reg_id, 'A').expect("glyph for A");
+    let (reg_ink, _) = raster_ink_and_width(&ts, reg_id, gid, 32.0)?;
+    let (bold_ink, _) = raster_ink_and_width(&ts, synth_bold, gid, 32.0)?;
+    let (italic_ink, italic_w) = raster_ink_and_width(&ts, synth_italic, gid, 32.0)?;
+    assert!(
+        bold_ink > reg_ink,
+        "synthetic bold ink ({bold_ink}) must exceed regular ink ({reg_ink})"
+    );
+    assert!(italic_ink > 0 && italic_w > 0, "synthetic italic must rasterize");
+
+    // Pluggable emoji rasterizer hook (e.g. macOS CoreText emjc)
+    ts.set_emoji_rasterizer(Arc::new(|_ps, _gid, _ppem| {
+        Some((0, 2, 2, 2, vec![10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255]))
+    }));
+    let emoji_params = RenderGlyphParams {
+        font_id: reg_id,
+        glyph_id: gid,
+        font_size: px(16.0),
+        subpixel_variant: Point { x: 0, y: 0 },
+        scale_factor: 1.0,
+        is_emoji: true,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    let bounds = ts.glyph_raster_bounds(&emoji_params)?;
+    let (sz, bgra) = ts.rasterize_glyph(&emoji_params, bounds)?;
+    assert_eq!((sz.width.0, sz.height.0), (2, 2));
+    // RGBA (10,20,30,255) -> BGRA (30,20,10,255)
+    assert_eq!(&bgra[..4], &[30, 20, 10, 255]);
+    Ok(())
+}
+

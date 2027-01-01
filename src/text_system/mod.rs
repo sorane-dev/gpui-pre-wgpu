@@ -25,6 +25,7 @@ use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 
 use self::font_db::{FaceId, FaceStyle, FontRegistry, check_is_known_emoji_font};
+pub use self::raster::EmojiRasterizer;
 use self::raster::{GlyphImage, ImageContent, RasterCache};
 use self::shaping::{
     ShapingCaches, clip_font_runs, contains_paragraph_separator, emit_shaped_run,
@@ -140,6 +141,8 @@ struct LoadedFont {
     weight: u16,
     variations: SmallVec<[([u8; 4], f32); 2]>,
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
+    synthetic_bold: bool,
+    synthetic_italic: bool,
 }
 
 struct TextSystemState {
@@ -152,9 +155,13 @@ struct TextSystemState {
     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
     /// Cache for implicit fallback `FaceId` + `weight` -> `FontId`.
     fallback_font_ids: HashMap<(FaceId, u16), FontId>,
+    /// Cache for synthetic bold/italic copies of an existing `FontId`.
+    synthetic_font_ids: HashMap<(FontId, bool, bool), FontId>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
     shaping_language: Option<Language>,
+    rendering_mode: TextRenderingMode,
+    synthetic_styles_enabled: bool,
 }
 
 impl UnifiedTextSystem {
@@ -170,9 +177,12 @@ impl UnifiedTextSystem {
             loaded_font_ids_by_key: HashMap::default(),
             font_ids_by_family_cache: HashMap::default(),
             fallback_font_ids: HashMap::default(),
+            synthetic_font_ids: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
             shaping_language,
+            rendering_mode: TextRenderingMode::Subpixel,
+            synthetic_styles_enabled: false,
         }))
     }
 
@@ -187,15 +197,47 @@ impl UnifiedTextSystem {
             loaded_font_ids_by_key: HashMap::default(),
             font_ids_by_family_cache: HashMap::default(),
             fallback_font_ids: HashMap::default(),
+            synthetic_font_ids: HashMap::default(),
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
             shaping_language: None,
+            rendering_mode: TextRenderingMode::Subpixel,
+            synthetic_styles_enabled: false,
         }))
     }
 
     /// Adds the font file at `path` via read-only mmap without copying into RAM (K0066).
     pub fn add_font_file(&self, path: &std::path::Path) -> Result<()> {
         self.0.write().add_font_file(path)
+    }
+
+    /// Registers an OS-discovered system font file via read-only mmap (deduplicated by canonical path).
+    pub fn add_system_font_file(&self, path: &std::path::Path) -> Result<()> {
+        self.0.write().add_system_font_file(path)
+    }
+
+    /// Registers a platform family alias (e.g. `.SystemUIFont` -> `SF Pro` or `Segoe UI`).
+    pub fn register_family_alias(&self, alias: &str, target: &str) {
+        let mut state = self.0.write();
+        state.font_ids_by_family_cache.clear();
+        state.registry.register_family_alias(alias, target);
+    }
+
+    /// Installs an optional platform emoji rasterizer callback (e.g. CoreText for macOS `emjc` bitmaps).
+    pub fn set_emoji_rasterizer(&self, hook: EmojiRasterizer) {
+        self.0.write().raster.set_emoji_rasterizer(hook);
+    }
+
+    /// Sets the `TextRenderingMode` reported by `PlatformTextSystem::recommended_rendering_mode`.
+    pub fn set_rendering_mode(&self, mode: TextRenderingMode) {
+        self.0.write().rendering_mode = mode;
+    }
+
+    /// Enables or disables synthetic bold/italic synthesis when a requested weight/style has no matching face.
+    pub fn set_synthetic_styles_enabled(&self, enabled: bool) {
+        let mut state = self.0.write();
+        state.synthetic_styles_enabled = enabled;
+        state.font_ids_by_family_cache.clear();
     }
 
     /// Returns the selected face's weight and style, which may differ from the request.
@@ -273,7 +315,8 @@ impl PlatformTextSystem for UnifiedTextSystem {
 
         let ix = find_best_match(font, &candidates, &state)?;
         let base_id = candidates[ix];
-        state.resolve_variable_weight(base_id, &key, font.weight)
+        let resolved = state.resolve_variable_weight(base_id, &key, font.weight)?;
+        Ok(state.resolve_synthetic_style(resolved, font))
     }
 
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
@@ -419,12 +462,22 @@ impl PlatformTextSystem for UnifiedTextSystem {
         self.0.write().layout_line(text, font_size, runs)
     }
 
+    fn synthetic_style(&self, font_id: FontId) -> (bool, bool) {
+        self.0
+            .read()
+            .loaded_fonts
+            .get(font_id.0)
+            .map_or((false, false), |loaded| {
+                (loaded.synthetic_bold, loaded.synthetic_italic)
+            })
+    }
+
     fn recommended_rendering_mode(
         &self,
         _font_id: FontId,
         _font_size: Pixels,
     ) -> TextRenderingMode {
-        TextRenderingMode::Subpixel
+        self.0.read().rendering_mode
     }
 }
 
@@ -465,6 +518,54 @@ impl TextSystemState {
         self.shaping.clear();
         self.registry.add_font_file(path, true)?;
         Ok(())
+    }
+
+    fn add_system_font_file(&mut self, path: &std::path::Path) -> Result<()> {
+        let added = self.registry.add_font_file(path, false)?;
+        if !added.is_empty() {
+            self.font_ids_by_family_cache.clear();
+            self.shaping.clear();
+        }
+        Ok(())
+    }
+
+    fn resolve_synthetic_style(&mut self, base_id: FontId, requested: &Font) -> FontId {
+        if !self.synthetic_styles_enabled {
+            return base_id;
+        }
+        let Some(base) = self.loaded_fonts.get(base_id.0) else {
+            return base_id;
+        };
+        let face_style = self
+            .registry
+            .face(base.face_id)
+            .map_or(FaceStyle::Normal, |f| f.style);
+        let want_bold = requested.weight.0 >= 600.0;
+        let want_italic = requested.style != gpui::FontStyle::Normal;
+        let synthetic_bold = want_bold && base.weight < 600;
+        let synthetic_italic = want_italic && face_style == FaceStyle::Normal;
+        if !synthetic_bold && !synthetic_italic {
+            return base_id;
+        }
+        let key = (base_id, synthetic_bold, synthetic_italic);
+        if let Some(&cached) = self.synthetic_font_ids.get(&key) {
+            return cached;
+        }
+        let synth = LoadedFont {
+            face_id: base.face_id,
+            font: base.font.clone(),
+            features: base.features.clone(),
+            is_known_emoji_font: base.is_known_emoji_font,
+            weight: base.weight,
+            variations: base.variations.clone(),
+            user_fallback_chain: Arc::clone(&base.user_fallback_chain),
+            synthetic_bold,
+            synthetic_italic,
+        };
+        let id = FontId(self.loaded_fonts.len());
+        self.loaded_fonts.push(synth);
+        self.synthetic_font_ids.insert(key, id);
+        id
     }
 
     #[profiling::function]
@@ -593,6 +694,8 @@ impl TextSystemState {
                 weight,
                 variations,
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
+                synthetic_bold: false,
+                synthetic_italic: false,
             });
             self.loaded_font_ids_by_key.insert(key, font_id);
         }
@@ -703,6 +806,8 @@ impl TextSystemState {
             weight: target_weight,
             variations,
             user_fallback_chain,
+            synthetic_bold: false,
+            synthetic_italic: false,
         });
         self.loaded_font_ids_by_key.insert(var_key, font_id);
         Ok(font_id)
@@ -745,6 +850,8 @@ impl TextSystemState {
             weight,
             variations,
             user_fallback_chain: Arc::from(Vec::new()),
+            synthetic_bold: false,
+            synthetic_italic: false,
         });
         self.fallback_font_ids.insert(key, font_id);
         Some(font_id)
@@ -805,7 +912,13 @@ impl TextSystemState {
             .face(loaded.face_id)
             .map(|f| f.postscript_name.as_str())
             .unwrap_or("");
-        self.raster.render_glyph(&loaded.font, ps_name, params)
+        self.raster.render_glyph(
+            &loaded.font,
+            ps_name,
+            params,
+            loaded.synthetic_bold,
+            loaded.synthetic_italic,
+        )
     }
 
     #[profiling::function]
