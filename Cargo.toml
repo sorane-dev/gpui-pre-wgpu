@@ -33,7 +33,8 @@ zed-rev = "bcf6582ce3500df93a8a39366640173e6786cea6"
 
 [features]
 default = []
-font-kit = ["dep:font-kit"]
+# Retained as a no-op feature for compatibility with gpui-pre-linux / gpui-pre-platform.
+font-kit = []
 # WgpuHeadlessRenderer (added by ibis inc. for ibisOffice): GPUI's headless
 # renderer trait is part of its test support.
 test-support = [
@@ -70,6 +71,10 @@ path = "tests/k0129_rtl.rs"
 name = "variable_otc_fallback"
 path = "tests/variable_otc_fallback.rs"
 
+[[test]]
+name = "off2026_text_system"
+path = "tests/off2026_text_system.rs"
+
 [dependencies.anyhow]
 version = "1.0.86"
 
@@ -80,18 +85,8 @@ version = "1"
 version = "=0.3.6"
 package = "gpui-pre-collections"
 
-[dependencies.cosmic-text]
-version = "0.19.0"
-# Modified by ibis inc. for ibisOffice (2026-12-10): words already shaped are kept (#418; see `cosmic_text_system.rs`).
-features = ["shape-run-cache"]
-
 [dependencies.etagere]
 version = "0.2"
-
-[dependencies.font-kit]
-version = "0.14.1-zed"
-optional = true
-package = "zed-font-kit"
 
 [dependencies.gpui]
 version = "=0.3.6"
@@ -102,8 +97,8 @@ package = "gpui-pre"
 version = "=0.3.6"
 package = "gpui-pre-util"
 
-[dependencies.itertools]
-version = "0.14.0"
+[dependencies.harfrust]
+version = "0.16"
 
 [dependencies.log]
 version = "0.4.16"
@@ -115,11 +110,17 @@ features = [
 [dependencies.parking_lot]
 version = "0.12.1"
 
+[dependencies.png]
+version = "0.18"
+
 [dependencies.profiling]
 version = "1"
 
 [dependencies.raw-window-handle]
 version = "0.6"
+
+[dependencies.skrifa]
+version = "0.50"
 
 [dependencies.smallvec]
 version = "1.6"
@@ -128,13 +129,18 @@ features = [
     "const_new",
 ]
 
-[dependencies.swash]
-version = "0.2.6"
+[dependencies.tiny-skia]
+version = "0.11"
+default-features = false
+features = ["std"]
 
 [dependencies.unicode-bidi]
 version = "0.3.18"
 features = ["hardcoded-data"]
 default-features = false
+
+[dependencies.unicode-script]
+version = "0.5"
 
 [dependencies.unicode-segmentation]
 version = "1.10"
@@ -142,10 +148,19 @@ version = "1.10"
 [dependencies.wgpu]
 version = "29.0.4"
 
+[dependencies.zeno]
+version = "0.3"
+
 [dependencies.image]
 version = "0.25.1"
 default-features = false
 optional = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.memmap2]
+version = "0.9"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.sys-locale]
+version = "0.3"
 
 [target.'cfg(target_family = "wasm")'.dependencies.web-sys]
 version = "0.3"
@@ -154,6 +169,9 @@ features = ["HtmlCanvasElement"]
 [target.'cfg(target_family = "wasm")'.dependencies.wgpu]
 version = "29.0.4"
 features = ["webgl"]
+
+[dev-dependencies.write-fonts]
+version = "0.56"
 
 [lints.clippy]
 dbg_macro = "deny"
